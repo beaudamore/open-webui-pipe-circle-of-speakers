@@ -20,11 +20,20 @@ blueprint folder.
 ├── README.md
 ├── LICENSE
 ├── pipe/
-│   └── circle_of_speakers.py      The Function (one file = one circle)
+│   ├── circle_of_speakers.py      The Function, 4.0 (one file = one circle)
+│   └── circle_of_speakers_v5.py   The Function, 5.0: speakers use their own filters and tools
 ├── action/
 │   └── play_circle_audio.py       Message action: read a circle reply aloud, one voice per speaker
+├── styles/
+│   └── custom.css                 Open WebUI custom stylesheet (damore.ai theme + speaker avatar size)
+├── tests/
+│   ├── test_circle_of_speakers_v5.py   Speaker call and tool loop of 5.0 (Open WebUI stubbed)
+│   └── test_play_circle_audio.py       The action: spoken takes, and its browser queue run in node
 ├── docs/
 │   ├── prompt-layout.md           Speaker request layout and prompt caching
+│   ├── speaker-filters-and-tools.md   What a speaker gets from its own model in 5.0
+│   ├── speaker-avatars.md         Where the avatar comes from and how it is sized
+│   ├── custom-css.md              The custom stylesheet and its Docker Compose mount
 │   ├── orchestration-cleanup-handoff.md   Why ordering rules live in Open WebUI
 │   ├── user-profile-integration.md
 │   └── web-search-context.md
@@ -48,22 +57,28 @@ did not change in the port.
 | `on_startup` / `on_valves_updated` refilled the speaker cache | No such hooks exist for Functions. The cache is filled on first use and refilled whenever the valves change. Adding or renaming speaker models in Open WebUI still needs a valve save or a Function toggle to be picked up. |
 | Errors raised out of the pipeline | Configuration errors (no API key, no speakers for the tag, orchestration failure) are shown in the chat as `❌ PIPELINE STOPPED: …`. |
 
-The in-process call is Open WebUI's `generate_chat_completion`, the same function the old
-`/api/v1/chat/completions` route ended in, but without the route's middleware. For the orderer and
-speaker calls that means: the speaker model's own system prompt and parameters still apply; inlet and
-outlet filters (user memory, speech tags, usage tracking) no longer run on those nested calls; a speaker
-model's attached knowledge is no longer retrieved for it; the admin-wide default model parameters are
-not merged in. Tools were never forwarded by the old route either. Errors from a speaker or the orderer
-(model not found, no access for this user, provider error) are shown in the chat instead of leaving the
-turn blank.
+The two files differ in how a speaker is called:
+
+- **`circle_of_speakers.py` (4.0)** uses Open WebUI's `generate_chat_completion`, the function the old
+  `/api/v1/chat/completions` route ended in, without the route's middleware. The speaker model's own
+  system prompt and parameters apply; its filters do not run, its attached knowledge is not retrieved,
+  the admin-wide default model parameters are not merged in, and its tools are not offered.
+- **`circle_of_speakers_v5.py` (5.0)** sends each speaker through Open WebUI's full chat route, so the
+  speaker runs with its own model's filters, tools and parameters, whatever the circle model has.
+  Details and what to expect: [`docs/speaker-filters-and-tools.md`](docs/speaker-filters-and-tools.md).
+
+In both, the ordering model uses the bare call, and errors from a speaker or the orderer (model not
+found, no access for this user, provider error) are shown in the chat instead of leaving the turn blank.
 
 Everything else is the blueprint code as it was: prompt layout, per-speaker history segregation, the
 orchestration contract, avatars, thinking-tag handling, usage aggregation, web search and memory
-context extraction.
+context extraction. One difference in 5.0: a speaker that thinks again after a tool call gets one
+collapsible thinking block per round, each opened on its own line so Open WebUI renders it collapsed.
 
 ## Install
 
-1. Open WebUI → Admin Panel → Functions → **+** → paste `pipe/circle_of_speakers.py`. Set the id and
+1. Open WebUI → Admin Panel → Functions → **+** → paste `pipe/circle_of_speakers.py` (4.0) or
+   `pipe/circle_of_speakers_v5.py` (5.0). Set the id and
    title to the circle you are installing (`circle_of_speakers` / "Circle of Speakers", or
    `stoic_circle` / "Stoic Circle"). Save.
 2. Enable it. One model with that title appears in the picker.
@@ -88,12 +103,14 @@ avatar to the new Function's model, then delete the old rows and the Pipelines c
 [`action/play_circle_audio.py`](action/play_circle_audio.py) is an Action Function. Installed and
 enabled, it adds a button under every assistant message. On a Circle reply it splits the message into
 the speakers' takes, sends each take to the TTS engine configured in **Settings → Audio** sentence by
-sentence, and plays the clips in order in the browser. The voice for a speaker is resolved in this order:
+sentence, and plays the clips in order in the browser, on an audio player of its own (separate from
+the chat's read-aloud button, so starting both plays both). The voice for a speaker is resolved in this order:
 the speaker model's **Voice** field (model editor, the same field the chat's speaker button uses), else
 the speaker's model id when the TTS engine lists a voice of that name (Open WebUI's own voices lookup,
 fetched once per press), else the default voice from Settings → Audio. The model id comes from the
 avatar URL the pipe writes. Optional "Now speaking, &lt;name&gt;" announcements use the
 `announcement_voice` valve. Nothing is written to disk; audio travels to the browser as base64.
+A speaker's thinking blocks are not read, however many the take has.
 
 Pauses are two valves, in seconds, `0` = none: `pause_after_announcement_seconds` (default `0.8`) is the
 silence between the announcement and the speaker's first sentence, and `pause_after_speaker_seconds`
@@ -139,7 +156,7 @@ then a per-round context block. Details and the reasoning behind the layout:
 | `ENABLE_DYNAMIC_INTRODUCTIONS` | `true` | One-time intro the first time a speaker appears in a chat. |
 | `ENABLE_USER_PROFILE_INTEGRATION` | `true` | Weave personal info from the user's system prompt into responses. |
 | `PROFILE_THUMBNAIL_ROOT` | `/api/v1/models/model/profile/image?id={model_id}&width={size}` | Avatar URL template. Empty = names only. |
-| `PROFILE_IMAGE_SIZE` | `60` | Pixel width filled into `{size}`. |
+| `PROFILE_IMAGE_SIZE` | `60` | Pixel width filled into `{size}`. Stock Open WebUI ignores it; the displayed size then comes from a CSS rule, see [`docs/speaker-avatars.md`](docs/speaker-avatars.md). |
 | `FIRST_SPEAKER_PROMPT_PREFIX` / `INTRODUCTION_PROMPT_PREFIX` | (text) | Cues placed at the top of the per-round context block. |
 | `enable_full_debug` / `enable_step_debug` | `false` | Verbose logging to the Open WebUI container log. |
 
@@ -147,7 +164,12 @@ There is no endpoint or API key valve: the Function runs inside Open WebUI and u
 
 ## Status
 
-Ported 2026-11-08 from circle-of-speakers-pipeline at commit `980177b`. Not yet verified in a live chat.
+Ported 2026-11-08 from circle-of-speakers-pipeline at commit `980177b`. Both versions are installed:
+4.0 as `circle_of_speakers`, 5.0 as `circle_of_speakers_v5_0`.
+
+5.0 passes its automated tests and is verified in a live chat for speaker selection, speaker replies,
+avatars, a speaker calling its own tools (two tool rounds in one turn, the tool's embed attached
+to the circle reply), and every thinking block of a turn rendering as a collapsible.
 
 ## Author
 

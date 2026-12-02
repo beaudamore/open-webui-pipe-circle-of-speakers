@@ -2,7 +2,7 @@
 title: Play Circle Audio
 author: beaudamore
 author_url: https://github.com/beaudamore/circle-of-speakers-pipeline
-version: 3.2
+version: 3.4
 license: MIT
 description: Message action for Circle of Speakers replies - reads each speaker's take aloud in that speaker's own voice, streamed sentence by sentence, using the TTS engine configured in Open WebUI Settings > Audio.
 icon_url: data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIxZW0iIGhlaWdodD0iMWVtIiB2aWV3Qm94PSIwIDAgMjU2IDI1NiI+PHBhdGggZmlsbD0iY3VycmVudENvbG9yIiBkPSJNMTM5IDE2Ni4yNmE2NiA2NiAwIDEgMC02MiAwYy0yMiA2LjIyLTQxLjg4IDE5LjE1LTU3LjYxIDM3Ljg4YTYgNiAwIDAgMCA5LjE4IDcuNzJDNDkuMTEgMTg3LjQ1IDc3LjMxIDE3NCAxMDggMTc0czU4LjkgMTMuNDUgNzkuNDEgMzcuODZhNiA2IDAgMSAwIDkuMTgtNy43MkMxODAuODYgMTg1LjQxIDE2MSAxNzIuNDggMTM5IDE2Ni4yNk01NCAxMDhhNTQgNTQgMCAxIDEgNTQgNTRhNTQuMDYgNTQuMDYgMCAwIDEtNTQtNTRtMTUxLjUyLTQxLjYxYTEwNi4zMyAxMDYuMzMgMCAwIDEgMCA4My4yMmE2IDYgMCAwIDEtMTEtNC43MWE5NC4zIDk0LjMgMCAwIDAgMC03My44YTYgNiAwIDAgMSAxMS00LjcxTTI0NiAxMDhhMTM3LjIgMTM3LjIgMCAwIDEtMTEuMTIgNTQuMzdhNiA2IDAgMCAxLTExLTQuNzRhMTI2LjQgMTI2LjQgMCAwIDAgMC05OS4yNmE2IDYgMCAwIDEgMTEtNC43NEExMzcuMiAxMzcuMiAwIDAgMSAyNDYgMTA4Ii8+PC9zdmc+
@@ -51,6 +51,16 @@ icon_url: data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAw
 # not heard from for _RUN_STALE_SECONDS no longer counts as generating, so a run that ended out of the
 # browser's sight does not swallow the next press. The browser queue object itself is unchanged, so a tab
 # that already ran 3.1 needs no reload.
+#
+# Version 3.3 (2026-12-02): every thinking block of a take is left out, not only the first. Up to 3.2 the
+# text after the first "</details>" was read, so a speaker that thought again after a tool call (pipe 5.0)
+# had its later reasoning spoken, and text written before the first block was dropped.
+#
+# Version 3.4 (2026-12-02): the queue plays on its own audio element. Up to 3.3 it borrowed the chat page's
+# hidden <audio id="audioElement">; Open WebUI 0.13.4 removed that id (commit da850248d), the lookup
+# returned nothing and the first clip was refused. The circle no longer shares a player with the chat's
+# own read-aloud button, so the two can sound at once if both are started. A queue object an older
+# version left in an open tab without a player is rebuilt on the next press; no reload needed.
 
 from typing import Optional, Callable, Awaitable, List, Dict, Tuple
 from types import SimpleNamespace
@@ -83,6 +93,11 @@ ICON_DATA_URL = (
     "MSAxMS00LjcxTTI0NiAxMDhhMTM3LjIgMTM3LjIgMCAwIDEtMTEuMTIgNTQuMzdhNiA2IDAgMCAxLTExLTQuNzRhMTI2LjQgMTI2LjQgMCAwIDAgMC05OS4y"
     "NmE2IDYgMCAwIDEgMTEtNC43NEExMzcuMiAxMzcuMiAwIDAgMSAyNDYgMTA4Ii8+PC9zdmc+"
 )
+
+# Browser-side: the circle's queue object, or null when there is none or it has no audio player (a tab
+# where 3.3 or older ran on Open WebUI 0.13.4+ holds such a queue). Every piece of browser code reads the
+# queue through this one expression, so a queue without a player is treated as absent everywhere.
+USABLE_QUEUE_JS = "(window.circleAudioQueue && window.circleAudioQueue.audio ? window.circleAudioQueue : null)"
 
 
 class Action:
@@ -191,15 +206,33 @@ class Action:
         re.DOTALL,
     )
 
+    # The collapsible thinking block the circle pipe writes: "<details>\n<summary>💭 Name's Thinking
+    # </summary> ... </details>". Only blocks with that summary are matched, so a <details> a speaker
+    # wrote in its own answer stays. A closed block ends at the close the pipe writes (blank line, then
+    # "</details>"), so a "</details>" the model mentions inside its reasoning does not end it, and it
+    # never runs past the start of another thinking block: a block left open by a failed speaker cannot
+    # swallow the next speaker. _UNCLOSED is a block whose close never arrived (a stopped reply or a
+    # failed speaker): it runs to the end of that speaker's take, so it is removed per take.
+    _THINKING_OPEN = r"<details>\s*<summary>💭"
+    _THINKING_BLOCK = re.compile(_THINKING_OPEN + r"(?:(?!" + _THINKING_OPEN + r").)*?\n\n</details>", re.DOTALL)
+    _THINKING_BLOCK_UNCLOSED = re.compile(_THINKING_OPEN + r".*", re.DOTALL)
+
+    def _drop_thinking_blocks(self, content: str) -> str:
+        """Remove every closed thinking block from a circle reply. A speaker that calls tools (pipe
+        5.0) writes one block per model call, anywhere in its take."""
+        return self._THINKING_BLOCK.sub("\n\n", content)
+
     def _clean_dialogue(self, dialogue: str) -> str:
-        """Drop a thinking block and all markup from a speaker's take."""
-        if "</details>" in dialogue:
-            dialogue = dialogue.split("</details>", 1)[1]
+        """Drop an unclosed thinking block and all markup from a speaker's take."""
+        dialogue = self._THINKING_BLOCK_UNCLOSED.sub("", dialogue)
         return self._strip_markup(dialogue)
 
     def _extract_speakers(self, content: str) -> List[Dict[str, str]]:
         """[{name, dialogue, model_id}] for every speaker heading in a circle reply."""
         speakers: List[Dict[str, str]] = []
+        # Before the takes are split: reasoning text can hold a "---" line or a bold "**Label**:" line,
+        # which would otherwise end the take early.
+        content = self._drop_thinking_blocks(content)
 
         for match in self._WITH_IMAGE.finditer(content):
             image_url = match.group(2).strip()
@@ -454,10 +487,10 @@ class Action:
         gets its answer."""
         return f"""
         try {{
-            const q = window.circleAudioQueue;
+            const q = {USABLE_QUEUE_JS};
             const generating = window.circleAudioRun != null
                 && (Date.now() - (window.circleAudioRunAt || 0)) < {cls._RUN_STALE_SECONDS * 1000};
-            // clips can sit queued with isPlaying false: the chat's own read-aloud holds the shared audio element
+            // clips still queued count as playing even when isPlaying is false
             const playing = !!(q && (q.isPlaying || q.queue.length > 0));
             if (generating || playing) {{
                 window.circleAudioRun = null;
@@ -476,7 +509,7 @@ class Action:
     @staticmethod
     def _if_current_run_js(run_id: str, statement: str) -> str:
         """statement, run only while run_id is still the claimed run and the queue exists."""
-        return f"if (window.circleAudioRun === '{run_id}' && window.circleAudioQueue) {{ {statement} }}"
+        return f"if (window.circleAudioRun === '{run_id}' && {USABLE_QUEUE_JS}) {{ {statement} }}"
 
     @staticmethod
     def _enqueue_js(run_id: str, clip_b64: str, mime: Optional[str], pause_ms: int) -> str:
@@ -485,7 +518,7 @@ class Action:
         pause = f"q.enqueuePause({int(pause_ms)});" if pause_ms > 0 else ""
         return f"""
         try {{
-            const q = window.circleAudioQueue;
+            const q = {USABLE_QUEUE_JS};
             if (!q || window.circleAudioRun !== '{run_id}') {{ return false; }}
             q.enqueueBlobFromBase64('{clip_b64}', {json.dumps(mime)});
             {pause}
@@ -499,17 +532,17 @@ class Action:
 
     @staticmethod
     def _queue_init_js(idle_icon_url: str) -> str:
-        """Browser-side queue: base64 -> blob URLs played in order on the chat's hidden audioElement,
+        """Browser-side queue: base64 -> blob URLs played in order on the queue's own audio element,
         with the action button's icon switching idle -> loading -> playing -> idle."""
         return f"""
-        if (!window.circleAudioQueue) {{
+        if (!{USABLE_QUEUE_JS}) {{
             window.circleAudioState = 'idle';
             window.circleAudioQueue = {{
                 queue: [],
                 blobUrls: [],
                 current: null,
                 pauseTimer: null,
-                audio: document.getElementById('audioElement'),
+                audio: new Audio(),
                 isPlaying: false,
                 cachedButton: null,
 
@@ -589,7 +622,6 @@ class Action:
 
                 next: function() {{
                     // a silence is running: only its own timer (which clears pauseTimer first) may advance.
-                    // audioElement is shared with the chat's own speaker button, whose 'ended' also lands here.
                     if (this.pauseTimer) {{
                         return;
                     }}
